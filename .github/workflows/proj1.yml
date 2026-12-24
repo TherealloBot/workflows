@@ -21,8 +21,9 @@ permissions: {}
 
 env:
   MODE: ${{ (github.event_name == 'schedule' || github.event.action == 'warm') && 'warm' || inputs.mode || 'release' }}
-  # Part of the cache key, so a bump costs one cold build.
-  TOOLCHAIN: 1.100.1
+  # Part of the cache key, so a bump costs one cold build. Not named TOOLCHAIN:
+  # Windows env names ignore case, and that would blank the action's own variable.
+  PINNED_RUST: 1.100.1
 
 defaults:
   run:
@@ -74,13 +75,13 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: ${{ env.TOOLCHAIN }}
+          toolchain: ${{ env.PINNED_RUST }}
 
       # rust-cache hashes every installed toolchain, so an image update to a
       # preinstalled one would still change the key.
       - name: Drop other toolchains
         run: |
-          rustup toolchain list | cut -d' ' -f1 | tr -d '\r' | { grep -v "^$TOOLCHAIN-" || true; } |
+          rustup toolchain list | cut -d' ' -f1 | tr -d '\r' | { grep -v "^$PINNED_RUST-" || true; } |
             while read -r name; do rustup toolchain uninstall "$name"; done
 
       - uses: Swatinem/rust-cache@v2
