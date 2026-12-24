@@ -2,10 +2,27 @@ name: proj1
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "release publishes. check builds and bundles without publishing. warm only fills caches."
+        type: choice
+        options: [release, check, warm]
+        default: release
+      ref:
+        description: "Source ref for check and warm. Ignored for release."
+        type: string
   repository_dispatch:
-    types: [build]
+    types: [build, warm]
+  schedule:
+    # GitHub drops caches that go unused for 7 days.
+    - cron: "17 3 */5 * *"
 
 permissions: {}
+
+env:
+  MODE: ${{ (github.event_name == 'schedule' || github.event.action == 'warm') && 'warm' || inputs.mode || 'release' }}
+  # Part of the cache key, so a bump costs one cold build.
+  TOOLCHAIN: 1.100.1
 
 defaults:
   run:
@@ -26,7 +43,7 @@ jobs:
       matrix:
         include:
           - {
-              os: ubuntu-latest,
+              os: ubuntu-24.04,
               bundles: "appimage",
               pattern: "*.AppImage",
               platform: "linux-x86_64",
@@ -49,37 +66,111 @@ jobs:
           repository: ${{ secrets.PROJ1_REPO }}
           token: ${{ secrets.PROJ1_TOKEN }}
           persist-credentials: false
+          ref: ${{ env.MODE != 'release' && inputs.ref || '' }}
 
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.14
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.TOOLCHAIN }}
+
+      # rust-cache hashes every installed toolchain, so an image update to a
+      # preinstalled one would still change the key.
+      - name: Drop other toolchains
+        run: |
+          rustup toolchain list | cut -d' ' -f1 | tr -d '\r' | { grep -v "^$TOOLCHAIN-" || true; } |
+            while read -r name; do rustup toolchain uninstall "$name"; done
 
       - uses: Swatinem/rust-cache@v2
+        id: rust
         with:
           workspaces: ./src-tauri -> target
-          key: ${{ matrix.os }}
+          shared-key: ${{ matrix.os }}
+          save-if: ${{ env.MODE == 'warm' }}
 
-      - name: System deps
-        if: matrix.os == 'ubuntu-latest'
+      - name: Stop early if already warm
+        if: env.MODE == 'warm' && steps.rust.outputs.cache-hit == 'true'
+        run: echo "SKIP=true" >> "$GITHUB_ENV"
+
+      # The workspace is on D:, and Bun can only hardlink within one drive.
+      - name: Keep temp files on the workspace drive
+        if: runner.os == 'Windows'
         run: |
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "BUN_INSTALL_CACHE_DIR=$RUNNER_TEMP/bun-cache" >> "$GITHUB_ENV"
+
+      - name: Restore packages
+        if: runner.os == 'Linux'
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/debs
+          key: debs-${{ matrix.os }}-${{ github.run_id }}
+          restore-keys: debs-${{ matrix.os }}-
+
+      # Mirrors sometimes drop to about 50 kB/s, so install from cached files and
+      # only download when they no longer fit the image.
+      - name: System deps
+        id: deps
+        if: runner.os == 'Linux'
+        run: |
+          debs="$HOME/debs"
+          if compgen -G "$debs/*.deb" > /dev/null &&
+            sudo apt-get install -y --no-download "$debs"/*.deb; then
+            exit 0
+          fi
+          rm -rf "$debs" && mkdir -p "$debs/partial"
+          packages=(libasound2-dev libappindicator3-dev
+            libwebkit2gtk-4.1-dev librsvg2-dev patchelf
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+            gstreamer1.0-pulseaudio gstreamer1.0-alsa)
+          options=(-y -o "Dir::Cache::archives=$debs" -o Acquire::Retries=3)
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libappindicator3-dev \
-            libwebkit2gtk-4.1-dev librsvg2-dev patchelf \
-            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-            gstreamer1.0-pulseaudio gstreamer1.0-alsa
+          for limit in 180 180 0; do
+            sudo timeout "$limit" apt-get install "${options[@]}" --download-only "${packages[@]}" && break
+          done
+          sudo apt-get install "${options[@]}" --no-download "${packages[@]}"
+          sudo rm -rf "$debs/partial" "$debs/lock"
+          sudo chown -R "$USER" "$debs"
+          echo "refreshed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Save packages
+        if: steps.deps.outputs.refreshed == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/debs
+          key: debs-${{ matrix.os }}-${{ github.run_id }}
 
       - name: Install
+        if: env.SKIP != 'true'
         run: bun install --frozen-lockfile >> build.log 2>&1
 
-      - name: Build
+      - name: Compile
+        if: env.SKIP != 'true'
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.PROJ1_SIGNING_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.PROJ1_SIGNING_PASSWORD }}
-        run: bunx tauri build --bundles ${{ matrix.bundles }} >> build.log 2>&1
+        run: bunx tauri build --no-bundle >> build.log 2>&1
+
+      - name: Bundle
+        if: env.MODE != 'warm'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.PROJ1_SIGNING_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.PROJ1_SIGNING_PASSWORD }}
+        run: bunx tauri bundle --bundles ${{ matrix.bundles }} >> build.log 2>&1
+
+      - name: Installer size
+        if: env.MODE != 'warm'
+        env:
+          PATTERN: ${{ matrix.pattern }}
+        run: |
+          find src-tauri/target/release/bundle -name "$PATTERN" -type f -exec cat {} + | wc -c
+          find src-tauri/target/release/bundle -name "*.sig" -type f | wc -l
 
       - name: Upload to R2
+        if: env.MODE == 'release'
         env:
           PLATFORM: ${{ matrix.platform }}
           PATTERN: ${{ matrix.pattern }}
@@ -99,6 +190,7 @@ jobs:
           fi
 
   dicts:
+    if: github.event.action == 'build' || inputs.mode == 'release'
     runs-on: ubuntu-latest
     env:
       S3_ENDPOINT: https://${{ secrets.PROJ1_R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
@@ -138,6 +230,7 @@ jobs:
 
   manifest:
     needs: build
+    if: github.event.action == 'build' || inputs.mode == 'release'
     runs-on: ubuntu-latest
     env:
       S3_ENDPOINT: https://${{ secrets.PROJ1_R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
